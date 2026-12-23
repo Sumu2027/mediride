@@ -1,37 +1,36 @@
+
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'login_screen.dart';
 
 class RegisterScreen extends StatefulWidget {
-  const RegisterScreen({super.key});
+  final ThemeMode themeMode;
+  final Future<void> Function(ThemeMode) onThemeChanged;
+
+  const RegisterScreen({
+    super.key,
+    required this.themeMode,
+    required this.onThemeChanged,
+  });
 
   @override
   State<RegisterScreen> createState() => _RegisterScreenState();
 }
 
 class _RegisterScreenState extends State<RegisterScreen> {
-  // ==================================================
   // CONTROLLERS
-  // ==================================================
-
   final _nameController = TextEditingController();
   final _emailController = TextEditingController();
   final _phoneController = TextEditingController();
   final _passwordController = TextEditingController();
   final _confirmPasswordController = TextEditingController();
 
-  // ==================================================
   // STATE
-  // ==================================================
-
   bool _isLoading = false;
   bool _obscurePassword = true;
   bool _obscureConfirmPassword = true;
 
-  // ==================================================
   // DISPOSE
-  // ==================================================
-
   @override
   void dispose() {
     _nameController.dispose();
@@ -39,24 +38,18 @@ class _RegisterScreenState extends State<RegisterScreen> {
     _phoneController.dispose();
     _passwordController.dispose();
     _confirmPasswordController.dispose();
-
     super.dispose();
   }
 
-  // ==================================================
   // REGISTER
-  // ==================================================
-
   Future<void> _register() async {
+    if (_isLoading) return;
+
     final name = _nameController.text.trim();
     final email = _emailController.text.trim();
     final phone = _phoneController.text.trim();
     final password = _passwordController.text;
     final confirmPassword = _confirmPasswordController.text;
-
-    // ------------------------------------------------
-    // VALIDATION
-    // ------------------------------------------------
 
     if (name.isEmpty) {
       _showMessage('Please enter your full name.');
@@ -100,10 +93,6 @@ class _RegisterScreenState extends State<RegisterScreen> {
       return;
     }
 
-    // ------------------------------------------------
-    // START LOADING
-    // ------------------------------------------------
-
     FocusScope.of(context).unfocus();
 
     setState(() {
@@ -111,56 +100,28 @@ class _RegisterScreenState extends State<RegisterScreen> {
     });
 
     try {
-      // ==================================================
-      // SUPABASE AUTH SIGN UP
-      // ==================================================
-
       final response = await Supabase.instance.client.auth.signUp(
         email: email,
         password: password,
-
-        // User information is also stored as metadata.
-        data: {'full_name': name, 'phone': phone},
+        data: {
+          'full_name': name,
+          'phone': phone,
+        },
       );
 
       if (!mounted) return;
-
-      // ==================================================
-      // CHECK USER
-      // ==================================================
 
       if (response.user == null) {
         _showMessage('Registration failed. Please try again.');
         return;
       }
 
-      // ==================================================
-      // PROFILE CREATION
-      // ==================================================
-
-      /*
-       * If Supabase email confirmation is disabled,
-       * a session will be available immediately.
-       *
-       * In that case we can insert the profile directly.
-       */
-
-      await Supabase.instance.client.from('profiles').insert({
-        'id': response.user!.id,
-        'name': name,
-        'email': email,
-        'phone': phone,
-        'role': 'patient',
-      });
-
-      if (!mounted) return;
-
-      // ==================================================
-      // SUCCESS
-      // ==================================================
+      if (response.user!.identities?.isEmpty ?? false) {
+        _showMessage('This email is already registered. Please login.');
+        return;
+      }
 
       if (response.session == null) {
-        // Email confirmation is enabled.
         _showMessage(
           'Account created! Please check your email to verify your account.',
         );
@@ -168,24 +129,26 @@ class _RegisterScreenState extends State<RegisterScreen> {
         _showMessage('Account created successfully!');
       }
 
-      // Go to Login
-      await Future.delayed(const Duration(milliseconds: 700));
+      await Future.delayed(const Duration(milliseconds: 1000));
 
       if (!mounted) return;
 
       Navigator.pushAndRemoveUntil(
         context,
-        MaterialPageRoute(builder: (context) => const LoginScreen()),
+        MaterialPageRoute(
+          builder: (context) => LoginScreen(
+            themeMode: widget.themeMode,
+            onThemeChanged: widget.onThemeChanged,
+          ),
+        ),
         (route) => false,
       );
     } on AuthException catch (e) {
       if (!mounted) return;
-
-      _showMessage('Auth Error: ${e.message}');
+      _showMessage('Registration failed: ${e.message}');
     } catch (e) {
       if (!mounted) return;
-
-      _showMessage('Error: $e');
+      _showMessage('Something went wrong. Please try again.');
     } finally {
       if (mounted) {
         setState(() {
@@ -195,22 +158,19 @@ class _RegisterScreenState extends State<RegisterScreen> {
     }
   }
 
-  // ==================================================
   // MESSAGE
-  // ==================================================
-
   void _showMessage(String message) {
     if (!mounted) return;
 
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+      SnackBar(
+        content: Text(message),
+        behavior: SnackBarBehavior.floating,
+      ),
     );
   }
 
-  // ==================================================
   // INPUT DECORATION
-  // ==================================================
-
   InputDecoration _inputDecoration({
     required String hintText,
     required IconData icon,
@@ -218,37 +178,37 @@ class _RegisterScreenState extends State<RegisterScreen> {
   }) {
     return InputDecoration(
       hintText: hintText,
-
-      prefixIcon: Icon(icon, size: 21, color: const Color(0xFF2563EB)),
-
+      prefixIcon: Icon(
+        icon,
+        size: 21,
+        color: const Color(0xFF2563EB),
+      ),
       suffixIcon: suffixIcon,
-
       filled: true,
       fillColor: const Color(0xFFF5F7FB),
-
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
-
+      contentPadding: const EdgeInsets.symmetric(
+        horizontal: 14,
+        vertical: 16,
+      ),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
         borderSide: BorderSide.none,
       ),
-
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
         borderSide: BorderSide.none,
       ),
-
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: Color(0xFF2563EB), width: 1.4),
+        borderSide: const BorderSide(
+          color: Color(0xFF2563EB),
+          width: 1.4,
+        ),
       ),
     );
   }
 
-  // ==================================================
   // BUILD
-  // ==================================================
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -263,9 +223,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
       body: Stack(
         children: [
-          // ==================================================
           // BACKGROUND IMAGE
-          // ==================================================
           Positioned.fill(
             child: Image.asset(
               'assets/images/login_background.jpg',
@@ -273,9 +231,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
             ),
           ),
 
-          // ==================================================
           // BLUE OVERLAY
-          // ==================================================
           Positioned.fill(
             child: Container(
               decoration: BoxDecoration(
@@ -292,13 +248,10 @@ class _RegisterScreenState extends State<RegisterScreen> {
             ),
           ),
 
-          // ==================================================
           // MAIN CONTENT
-          // ==================================================
           SafeArea(
             child: SingleChildScrollView(
               physics: const BouncingScrollPhysics(),
-
               padding: const EdgeInsets.fromLTRB(22, 5, 22, 25),
 
               child: Center(
@@ -307,9 +260,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
                   child: Column(
                     children: [
-                      // ==================================================
                       // LOGO
-                      // ==================================================
                       Container(
                         height: 68,
                         width: 68,
@@ -324,7 +275,6 @@ class _RegisterScreenState extends State<RegisterScreen> {
                             ),
                           ],
                         ),
-
                         child: const Icon(
                           Icons.local_hospital_rounded,
                           size: 35,
@@ -349,18 +299,18 @@ class _RegisterScreenState extends State<RegisterScreen> {
                       const Text(
                         "Create your MediRide account",
                         textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 13.5, color: Colors.white70),
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: Colors.white70,
+                        ),
                       ),
 
                       const SizedBox(height: 22),
 
-                      // ==================================================
                       // REGISTER CARD
-                      // ==================================================
                       Container(
                         width: double.infinity,
                         padding: const EdgeInsets.fromLTRB(22, 24, 22, 20),
-
                         decoration: BoxDecoration(
                           color: Colors.white,
                           borderRadius: BorderRadius.circular(26),
@@ -375,11 +325,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
-
                           children: [
-                            // ==================================================
                             // FULL NAME
-                            // ==================================================
                             const Text(
                               "Full Name",
                               style: TextStyle(
@@ -402,9 +349,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
                             const SizedBox(height: 17),
 
-                            // ==================================================
                             // EMAIL
-                            // ==================================================
                             const Text(
                               "Email Address",
                               style: TextStyle(
@@ -428,9 +373,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
                             const SizedBox(height: 17),
 
-                            // ==================================================
                             // PHONE
-                            // ==================================================
                             const Text(
                               "Phone Number",
                               style: TextStyle(
@@ -454,9 +397,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
                             const SizedBox(height: 17),
 
-                            // ==================================================
                             // PASSWORD
-                            // ==================================================
                             const Text(
                               "Password",
                               style: TextStyle(
@@ -472,7 +413,6 @@ class _RegisterScreenState extends State<RegisterScreen> {
                               controller: _passwordController,
                               obscureText: _obscurePassword,
                               textInputAction: TextInputAction.next,
-
                               decoration: _inputDecoration(
                                 hintText: "Create a password",
                                 icon: Icons.lock_outline_rounded,
@@ -495,9 +435,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
                             const SizedBox(height: 17),
 
-                            // ==================================================
                             // CONFIRM PASSWORD
-                            // ==================================================
                             const Text(
                               "Confirm Password",
                               style: TextStyle(
@@ -512,15 +450,12 @@ class _RegisterScreenState extends State<RegisterScreen> {
                             TextField(
                               controller: _confirmPasswordController,
                               obscureText: _obscureConfirmPassword,
-
                               textInputAction: TextInputAction.done,
-
                               onSubmitted: (_) {
                                 if (!_isLoading) {
                                   _register();
                                 }
                               },
-
                               decoration: _inputDecoration(
                                 hintText: "Confirm your password",
                                 icon: Icons.lock_outline_rounded,
@@ -544,32 +479,23 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
                             const SizedBox(height: 25),
 
-                            // ==================================================
                             // CREATE ACCOUNT BUTTON
-                            // ==================================================
                             SizedBox(
                               width: double.infinity,
                               height: 54,
-
                               child: ElevatedButton(
                                 onPressed: _isLoading ? null : _register,
-
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: const Color(0xFF2563EB),
-
                                   disabledBackgroundColor: const Color(
                                     0xFF93B4F5,
                                   ),
-
                                   foregroundColor: Colors.white,
-
                                   elevation: 2,
-
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(14),
                                   ),
                                 ),
-
                                 child: _isLoading
                                     ? const SizedBox(
                                         height: 23,
@@ -602,12 +528,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
                             const SizedBox(height: 19),
 
-                            // ==================================================
                             // LOGIN
-                            // ==================================================
                             Row(
                               mainAxisAlignment: MainAxisAlignment.center,
-
                               children: [
                                 const Text(
                                   "Already have an account?",
@@ -624,28 +547,19 @@ class _RegisterScreenState extends State<RegisterScreen> {
                                     Navigator.pushReplacement(
                                       context,
                                       MaterialPageRoute(
-                                        builder: (context) =>
-                                            const LoginScreen(),
+                                        builder: (context) => LoginScreen(
+                                          themeMode: widget.themeMode,
+                                          onThemeChanged:
+                                              widget.onThemeChanged,
+                                        ),
                                       ),
                                     );
                                   },
-
-                                  style: TextButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 5,
-                                      vertical: 4,
-                                    ),
-                                    minimumSize: Size.zero,
-                                    tapTargetSize:
-                                        MaterialTapTargetSize.shrinkWrap,
-                                  ),
-
                                   child: const Text(
                                     "Login",
                                     style: TextStyle(
                                       color: Color(0xFF2563EB),
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w800,
+                                      fontWeight: FontWeight.w700,
                                     ),
                                   ),
                                 ),
@@ -657,9 +571,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
                       const SizedBox(height: 17),
 
-                      // ==================================================
                       // SECURITY
-                      // ==================================================
                       Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
@@ -668,9 +580,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                             size: 15,
                             color: Colors.white.withOpacity(0.75),
                           ),
-
                           const SizedBox(width: 6),
-
                           Text(
                             "Your information is protected",
                             style: TextStyle(

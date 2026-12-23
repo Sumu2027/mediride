@@ -35,67 +35,143 @@ class _PickupLocationScreenState extends State<PickupLocationScreen> {
   // নতুন request এলে আগের request-এর result ignore করবে
   int addressRequestId = 0;
 
-  // Latitude ও Longitude থেকে address বের করা
-  Future<void> _getAddressFromCoordinates(LatLng location) async {
-    final int requestId = ++addressRequestId;
+  // Prefer a nearby named neighbourhood/locality, then a named landmark.
+  // The actual GPS coordinates are never changed by address lookup.
+  Future<String?> _nearestPlace(LatLng point) async {
+    // Overpass QL is a Dart multiline string. Escape the regex dollar sign.
+    final query = '''
+[out:json][timeout:20];
+(
+  nwr(around:1500,${point.latitude},${point.longitude})
+    ["name"]["place"~"^(neighbourhood|quarter|suburb|locality|hamlet|village)\$"];
+  nwr(around:500,${point.latitude},${point.longitude})["name"]["amenity"];
+  nwr(around:500,${point.latitude},${point.longitude})["name"]["shop"];
+  nwr(around:500,${point.latitude},${point.longitude})["name"]["tourism"];
+  nwr(around:500,${point.latitude},${point.longitude})["name"]["office"];
+  nwr(around:500,${point.latitude},${point.longitude})["name"]["highway"="bus_stop"];
+);
+out center;
+''';
 
+    final response = await http.post(
+      Uri.parse('https://overpass.kumi.systems/api/interpreter'),
+      body: {'data': query},
+    ).timeout(const Duration(seconds: 25));
+
+    if (response.statusCode != 200) return null;
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    final elements = data['elements'] as List<dynamic>? ?? [];
+
+    String? bestArea;
+    String? bestLandmark;
+    double areaDistance = double.infinity;
+    double landmarkDistance = double.infinity;
+
+    for (final item in elements) {
+      if (item is! Map<String, dynamic>) continue;
+      final tags = item['tags'];
+      if (tags is! Map) continue;
+
+      final name = (tags['name:en'] ?? tags['name'] ?? '').toString().trim();
+      final center = item['center'];
+      final lat = item['lat'] ?? (center is Map ? center['lat'] : null);
+      final lon = item['lon'] ?? (center is Map ? center['lon'] : null);
+      if (name.isEmpty || lat is! num || lon is! num) continue;
+
+      final distance = const Distance().as(
+        LengthUnit.Meter,
+        point,
+        LatLng(lat.toDouble(), lon.toDouble()),
+      );
+      final isArea = tags['place'] != null;
+      if (isArea && distance < areaDistance) {
+        areaDistance = distance;
+        bestArea = name;
+      } else if (!isArea && distance < landmarkDistance) {
+        landmarkDistance = distance;
+        bestLandmark = name;
+      }
+    }
+
+    // These names are approximate; the selected GPS point remains unchanged.
+    if (bestArea != null) return 'Near $bestArea';
+    if (bestLandmark != null) return 'Near $bestLandmark';
+    return null;
+  }
+
+  Future<void> _getAddressFromCoordinates(LatLng location) async {
+    final requestId = ++addressRequestId;
     setState(() {
       isLoadingAddress = true;
-      selectedAddress = 'Finding address...';
+      selectedAddress = 'Finding nearby place...';
     });
-
+    final fallback =
+        '${location.latitude.toStringAsFixed(6)}, ${location.longitude.toStringAsFixed(6)}';
+    String address = fallback;
+    String area = '';
+    String? specificName;
     try {
-      final Uri url = Uri.https(
-        'nominatim.openstreetmap.org',
-        '/reverse',
-        {
-          'format': 'jsonv2',
-          'lat': location.latitude.toString(),
-          'lon': location.longitude.toString(),
-          'zoom': '18',
-          'addressdetails': '1',
-        },
-      );
-
-      final response = await http.get(
-        url,
-        headers: {
-          // নিজের app-এর পরিচয় দিন; production-এ contact info যোগ করুন
-          'User-Agent': 'MediRide/1.0 (Flutter app)',
-          'Accept': 'application/json',
-        },
-      );
-
-      if (requestId != addressRequestId || !mounted) return;
-
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> data =
-            jsonDecode(response.body) as Map<String, dynamic>;
-
-        final String? address = data['display_name'] as String?;
-
-        setState(() {
-          selectedAddress = (address != null && address.isNotEmpty)
-              ? address
-              : 'Address not found for this location.';
-          isLoadingAddress = false;
-        });
-      } else {
-        setState(() {
-          selectedAddress =
-              'Could not find address. Please try another location.';
-          isLoadingAddress = false;
-        });
-      }
-    } catch (e) {
-      if (requestId != addressRequestId || !mounted) return;
-
-      setState(() {
-        selectedAddress =
-            'Address lookup failed. Please check your internet connection.';
-        isLoadingAddress = false;
+      final url = Uri.https('nominatim.openstreetmap.org', '/reverse', {
+        'format': 'jsonv2',
+        'lat': location.latitude.toString(),
+        'lon': location.longitude.toString(),
+        'zoom': '18',
+        'addressdetails': '1',
+        'accept-language': 'en',
       });
+      final response = await http.get(url, headers: {
+        'Accept': 'application/json',
+        'Accept-Language': 'en',
+      }).timeout(const Duration(seconds: 12));
+      if (!mounted || requestId != addressRequestId) return;
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final parts = data['address'] is Map
+            ? Map<String, dynamic>.from(data['address'] as Map)
+            : <String, dynamic>{};
+        // Road alone is not enough: it may hide a more familiar neighbourhood.
+        final detail = parts['neighbourhood'] ??
+            parts['quarter'] ??
+            parts['suburb'] ??
+            parts['residential'] ??
+            parts['hamlet'] ??
+            parts['village'] ??
+            parts['locality'];
+        specificName = detail?.toString().trim();
+        area = (parts['city'] ??
+                parts['town'] ??
+                parts['county'] ??
+                parts['city_district'] ??
+                '')
+            .toString()
+            .trim();
+        final display = (data['display_name'] ?? '').toString().trim();
+        if (display.isNotEmpty) address = display;
+      }
+    } catch (_) {
+      // Continue with the nearby-place lookup.
     }
+    // Always try nearby named localities; even a named road may be too vague.
+    try {
+      final nearby = await _nearestPlace(location);
+      if (!mounted || requestId != addressRequestId) return;
+      if (nearby != null && nearby.isNotEmpty) {
+        address = '$nearby${area.isEmpty ? '' : ', $area'}';
+      } else if (specificName != null && specificName.isNotEmpty) {
+        address =
+            '$specificName${area.isEmpty || specificName == area ? '' : ', $area'}';
+      }
+    } catch (_) {
+      if (specificName != null && specificName.isNotEmpty) {
+        address =
+            '$specificName${area.isEmpty || specificName == area ? '' : ', $area'}';
+      }
+    }
+    if (!mounted || requestId != addressRequestId) return;
+    setState(() {
+      selectedAddress = address;
+      isLoadingAddress = false;
+    });
   }
 
   // Current GPS Location বের করার function

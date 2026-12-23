@@ -3,7 +3,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'auth_gate.dart';
 
 class ResetPasswordPage extends StatefulWidget {
-  const ResetPasswordPage({super.key});
+  final ThemeMode themeMode;
+  final Future<void> Function(ThemeMode) onThemeChanged;
+
+  const ResetPasswordPage({
+    super.key,
+    required this.themeMode,
+    required this.onThemeChanged,
+  });
 
   @override
   State<ResetPasswordPage> createState() => _ResetPasswordPageState();
@@ -57,9 +64,13 @@ class _ResetPasswordPageState extends State<ResetPasswordPage> {
         ),
       );
 
-      // Return to the authentication screen.
       Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(builder: (_) => const AuthGate()),
+        MaterialPageRoute(
+          builder: (_) => AuthGate(
+            themeMode: widget.themeMode,
+            onThemeChanged: widget.onThemeChanged,
+          ),
+        ),
         (route) => false,
       );
     } on AuthException catch (e) {

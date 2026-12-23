@@ -1,13 +1,28 @@
+import 'dart:convert';
+import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'login_screen.dart';
 import 'booking_screen.dart';
+import 'activity_screen.dart';
+import 'services_screen.dart';
 import 'pickup_location_screen.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:geolocator/geolocator.dart';
+import 'profiles/profile_screen.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  final ThemeMode themeMode;
+
+  final Future<void> Function(ThemeMode) onThemeChanged;
+
+  const HomeScreen({
+    super.key,
+    required this.themeMode,
+    required this.onThemeChanged,
+  });
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -21,6 +36,394 @@ class _HomeScreenState extends State<HomeScreen> {
   static const Color borderColor = Color(0xFFE5EAF2);
 
   int _selectedIndex = 0;
+
+  // Available ambulances from Supabase (not hard-coded demo markers).
+  List<Map<String, dynamic>> _availableAmbulances = [];
+  LatLng? _currentLocation;
+  LatLng? get _searchCenter => _pickupLocation ?? _currentLocation;
+
+  double _distanceKm(LatLng a, LatLng b) =>
+      const Distance().as(LengthUnit.Kilometer, a, b);
+
+  List<Map<String, dynamic>> get _sortedAvailableAmbulances {
+    final center = _searchCenter;
+    final vehicles = _availableAmbulances
+        .where((vehicle) => _coordinateOf(vehicle) != null)
+        .toList();
+    if (center != null) {
+      vehicles.sort(
+        (a, b) => _distanceKm(
+          center,
+          _coordinateOf(a)!,
+        ).compareTo(_distanceKm(center, _coordinateOf(b)!)),
+      );
+    }
+    return vehicles;
+  }
+
+  String _normalizedType(dynamic type) {
+    final value = (type ?? '').toString().toLowerCase();
+    return value == 'normal' ? 'basic' : value;
+  }
+
+  Map<String, dynamic> _bookingAmbulance(
+    Map<String, dynamic> vehicle,
+    Map<String, dynamic> category,
+  ) {
+    return {
+      ...category,
+      'id': vehicle['id'],
+      'ambulance_id': vehicle['id'],
+      'driver_id': vehicle['driver_id'],
+      'vehicle_number': vehicle['vehicle_number'],
+      'latitude': vehicle['latitude'],
+      'longitude': vehicle['longitude'],
+      if (_pickupLocation != null) 'pickup_location': _pickupLocation,
+      if (_pickupAddress != null) 'pickup_address': _pickupAddress,
+    };
+  }
+
+  void _chooseSpecificAmbulance(
+    Map<String, dynamic> category, {
+    String bookingType = 'normal',
+  }) {
+    if (_searchCenter == null) {
+      _showMessage('Select a pickup location or enable GPS first.');
+      _selectPickupLocation();
+      return;
+    }
+    final matches = _sortedAvailableAmbulances
+        .where(
+          (vehicle) =>
+              _normalizedType(vehicle['type']) ==
+              _normalizedType(category['name']),
+        )
+        .toList();
+    if (matches.isEmpty) {
+      _showMessage('No available ${category['name']} ambulance.');
+      return;
+    }
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 8, 18, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Select ${category['name']} Ambulance',
+                style: const TextStyle(
+                  fontSize: 19,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Only the driver you select will receive your booking request.',
+              ),
+              const SizedBox(height: 12),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: matches.map((vehicle) {
+                    final distance = _distanceKm(
+                      _searchCenter!,
+                      _coordinateOf(vehicle)!,
+                    );
+                    return ListTile(
+                      leading: const Icon(
+                        Icons.local_shipping,
+                        color: primaryBlue,
+                      ),
+                      title: Text(
+                        'Vehicle ${vehicle['vehicle_number'] ?? vehicle['id']}',
+                      ),
+                      subtitle: Text(
+                        '${distance.toStringAsFixed(2)} km away • Available',
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () {
+                        Navigator.pop(sheetContext);
+                        _startBooking(
+                          bookingType,
+                          _bookingAmbulance(vehicle, category),
+                        );
+                      },
+                    );
+                  }).toList(),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  bool _sosLoading = false;
+
+  // Resolve GPS coordinates to a place name for SOS pickup.
+  Future<String> _sosPickupAddress(LatLng point) async {
+    final fallback =
+        '${point.latitude.toStringAsFixed(6)}, ${point.longitude.toStringAsFixed(6)}';
+    try {
+      final uri = Uri.https('nominatim.openstreetmap.org', '/reverse', {
+        'format': 'jsonv2',
+        'lat': point.latitude.toString(),
+        'lon': point.longitude.toString(),
+        'zoom': '16',
+        'addressdetails': '1',
+        'accept-language': 'en',
+      });
+      final response = await http
+          .get(
+            uri,
+            headers: {'Accept': 'application/json', 'Accept-Language': 'en'},
+          )
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final address = (data['display_name'] ?? '').toString().trim();
+        if (address.isNotEmpty) return address;
+      }
+    } catch (_) {
+      // SOS must remain usable even when the geocoding service fails.
+    }
+    return fallback;
+  }
+
+  // SOS reuses the existing booking form and driver workflow.
+  // The closest available ambulance is suggested, never auto-dispatched.
+  Future<void> _startEmergencySos() async {
+    if (_sosLoading) return;
+    setState(() => _sosLoading = true);
+    try {
+      LatLng? pickup;
+      String? pickupAddress;
+      if (await Geolocator.isLocationServiceEnabled()) {
+        var permission = await Geolocator.checkPermission();
+        if (permission == LocationPermission.denied) {
+          permission = await Geolocator.requestPermission();
+        }
+        if (permission == LocationPermission.whileInUse ||
+            permission == LocationPermission.always) {
+          final position = await Geolocator.getCurrentPosition();
+          pickup = LatLng(position.latitude, position.longitude);
+          pickupAddress = await _sosPickupAddress(pickup);
+        }
+      }
+      if (!mounted) return;
+      if (pickup == null) {
+        _showMessage('GPS unavailable. Please select your pickup location.');
+        await _selectPickupLocation();
+        if (!mounted) return;
+        pickup = _pickupLocation;
+        pickupAddress = _pickupAddress;
+      }
+      if (pickup == null) return;
+
+      // Query fresh availability, not cached Home Screen markers.
+      final rows = await Supabase.instance.client
+          .from('ambulances')
+          .select('id,driver_id,type,vehicle_number,status,latitude,longitude')
+          .eq('status', 'available');
+      if (!mounted) return;
+      final candidates =
+          List<Map<String, dynamic>>.from(
+            rows,
+          ).where((v) => _coordinateOf(v) != null).toList()..sort(
+            (a, b) => _distanceKm(
+              pickup!,
+              _coordinateOf(a)!,
+            ).compareTo(_distanceKm(pickup!, _coordinateOf(b)!)),
+          );
+      if (candidates.isEmpty) {
+        _showMessage(
+          'No available ambulance with a saved GPS location. Seek local emergency assistance if needed.',
+        );
+        return;
+      }
+      final nearest = candidates.first;
+      final category = _ambulances.firstWhere(
+        (c) => _normalizedType(c['name']) == _normalizedType(nearest['type']),
+        orElse: () => _ambulances.first,
+      );
+      final distance = _distanceKm(pickup, _coordinateOf(nearest)!);
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Emergency SOS'),
+          content: Text(
+            'Nearest available: ${nearest['type']} Ambulance '
+            '(Vehicle ${nearest['vehicle_number'] ?? nearest['id']})\n'
+            '${distance.toStringAsFixed(2)} km away (straight-line).\n\n'
+            'Continue to enter patient details, destination and review fare? '
+            'The request is not sent until you confirm.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Continue'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+      setState(() {
+        _pickupLocation = pickup;
+        _pickupAddress = pickupAddress;
+        _currentLocation = pickup;
+      });
+      final selection = _bookingAmbulance(nearest, category);
+      selection['pickup_location'] = pickup;
+      selection['pickup_address'] = pickupAddress;
+      selection['is_emergency'] = true;
+      await _startBooking('emergency', selection);
+    } catch (e) {
+      _showMessage('Could not start SOS booking: $e');
+    } finally {
+      if (mounted) setState(() => _sosLoading = false);
+    }
+  }
+
+  bool _ambulancesLoading = false;
+  bool _gpsLoading = false;
+  String? _ambulanceLoadError;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAvailableAmbulances();
+    _loadCurrentLocation();
+  }
+
+  Future<void> _loadAvailableAmbulances() async {
+    if (!mounted) return;
+    setState(() {
+      _ambulancesLoading = true;
+      _ambulanceLoadError = null;
+    });
+    try {
+      final rows = await Supabase.instance.client
+          .from('ambulances')
+          .select(
+            'id, driver_id, type, vehicle_number, status, latitude, longitude',
+          )
+          .eq('status', 'available');
+      if (!mounted) return;
+      setState(() {
+        _availableAmbulances = List<Map<String, dynamic>>.from(
+          rows,
+        ).where((row) => _coordinateOf(row) != null).toList();
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _ambulanceLoadError = error.toString());
+    } finally {
+      if (mounted) setState(() => _ambulancesLoading = false);
+    }
+  }
+
+  LatLng? _coordinateOf(Map<String, dynamic> row) {
+    final lat = (row['latitude'] as num?)?.toDouble();
+    final lon = (row['longitude'] as num?)?.toDouble();
+    if (lat == null ||
+        lon == null ||
+        lat < -90 ||
+        lat > 90 ||
+        lon < -180 ||
+        lon > 180) {
+      return null;
+    }
+    return LatLng(lat, lon);
+  }
+
+  Future<void> _loadCurrentLocation() async {
+    if (_gpsLoading) return;
+    setState(() => _gpsLoading = true);
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) return;
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever)
+        return;
+      final position = await Geolocator.getCurrentPosition();
+      if (!mounted) return;
+      setState(
+        () => _currentLocation = LatLng(position.latitude, position.longitude),
+      );
+    } catch (_) {
+      // Map remains usable even if browser GPS is unavailable or denied.
+    } finally {
+      if (mounted) setState(() => _gpsLoading = false);
+    }
+  }
+
+  void _showAmbulanceOnMap(Map<String, dynamic> vehicle) {
+    final category = _ambulances.firstWhere(
+      (item) =>
+          _normalizedType(item['name']) == _normalizedType(vehicle['type']),
+      orElse: () => _ambulances.first,
+    );
+    final center = _searchCenter;
+    final location = _coordinateOf(vehicle);
+    final distance = center != null && location != null
+        ? _distanceKm(center, location).toStringAsFixed(2)
+        : 'Unknown';
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${vehicle['type'] ?? 'Ambulance'} Ambulance',
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text('Vehicle: ${vehicle['vehicle_number'] ?? 'Not provided'}'),
+              Text('Distance from pickup: $distance km'),
+              const Text('Status: Available'),
+              const SizedBox(height: 10),
+              const Text('Position is the last saved driver GPS location.'),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  onPressed: () {
+                    Navigator.pop(sheetContext);
+                    _startBooking(
+                      'normal',
+                      _bookingAmbulance(vehicle, category),
+                    );
+                  },
+                  child: const Text('Select This Ambulance'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   // User-selected pickup coordinates and address
   LatLng? _pickupLocation;
@@ -46,15 +449,16 @@ class _HomeScreenState extends State<HomeScreen> {
   final List<Map<String, dynamic>> _ambulances = [
     {
       'name': 'Basic',
-      'subtitle': 'Basic patient transportation',
+      'subtitle': 'Basic mediuser transportation',
       'image': 'assets/images/basic_ambulance.jpg',
       'icon': Icons.airport_shuttle_rounded,
       'color': primaryBlue,
       'eta': '7 min',
-      'price': 1200,
+      'price': 500,
+      'perKm': 40,
       'facilities': ['Oxygen', 'Stretcher'],
       'description':
-          'Suitable for patients who need safe transportation and basic medical assistance.',
+          'Suitable for mediusers who need safe transportation and basic medical assistance.',
     },
     {
       'name': 'CCU',
@@ -63,10 +467,11 @@ class _HomeScreenState extends State<HomeScreen> {
       'icon': Icons.airport_shuttle_rounded,
       'color': Color(0xFFDC5A42),
       'eta': '10 min',
-      'price': 2500,
+      'price': 1000,
+      'perKm': 70,
       'facilities': ['Oxygen', 'Cardiac Monitor', 'Emergency Equipment'],
       'description':
-          'Designed for patients requiring cardiac monitoring and advanced emergency support.',
+          'Designed for mediusers requiring cardiac monitoring and advanced emergency support.',
     },
     {
       'name': 'ICU',
@@ -75,10 +480,11 @@ class _HomeScreenState extends State<HomeScreen> {
       'icon': Icons.airport_shuttle_rounded,
       'color': Color(0xFF7C3AED),
       'eta': '12 min',
-      'price': 3500,
+      'price': 1500,
+      'perKm': 100,
       'facilities': ['Ventilator', 'Cardiac Monitor', 'Medical Support'],
       'description':
-          'For critically ill patients who require advanced equipment during transportation.',
+          'For critically ill mediusers who require advanced equipment during transportation.',
     },
   ];
 
@@ -93,8 +499,13 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return;
       Navigator.pushAndRemoveUntil(
         context,
-        MaterialPageRoute(builder: (_) => const LoginScreen()),
-        (_) => false,
+        MaterialPageRoute(
+          builder: (_) => LoginScreen(
+            themeMode: widget.themeMode,
+            onThemeChanged: widget.onThemeChanged,
+          ),
+        ),
+        (route) => false,
       );
     } catch (_) {
       if (!mounted) return;
@@ -205,7 +616,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 const SizedBox(width: 5),
                                 Expanded(
                                   child: Text(
-                                    'Estimated arrival: ${ambulance['eta']}',
+                                    'Illustrative arrival: ${ambulance['eta']}',
                                     style: const TextStyle(
                                       fontSize: 12,
                                       color: primaryBlue,
@@ -234,7 +645,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'Estimated fare',
+                                'Fare rate',
                                 style: TextStyle(
                                   color: Colors.grey.shade600,
                                   fontSize: 12,
@@ -242,7 +653,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                               const SizedBox(height: 5),
                               Text(
-                                '৳${_formatPrice(ambulance['price'] as int)}',
+                                '৳${_formatPrice(ambulance['price'] as int)} + ৳${ambulance['perKm']}/km',
                                 style: const TextStyle(
                                   fontSize: 25,
                                   fontWeight: FontWeight.bold,
@@ -259,7 +670,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'Estimated arrival',
+                                'Illustrative ETA',
                                 style: TextStyle(
                                   color: Colors.grey.shade600,
                                   fontSize: 12,
@@ -336,18 +747,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       onPressed: () {
                         Navigator.pop(sheetContext);
 
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (_) => BookingScreen(
-                              ambulance: {
-                                ...ambulance,
-                                'pickup_location': _pickupLocation,
-                                'pickup_address': _pickupAddress,
-                              },
-                            ),
-                          ),
-                        );
+                        _chooseSpecificAmbulance(ambulance);
                       },
                       child: const Text(
                         'Continue Booking',
@@ -371,28 +771,19 @@ class _HomeScreenState extends State<HomeScreen> {
     String bookingType,
     Map<String, dynamic> ambulance,
   ) async {
+    bookingType = bookingType.trim().toLowerCase();
+    if (bookingType != 'normal' && bookingType != 'emergency') {
+      _showMessage('Unsupported booking type.');
+      return;
+    }
     DateTime? selectedDate;
     TimeOfDay? selectedTime;
 
-    if (bookingType == 'Reservation') {
-      selectedDate = await showDatePicker(
-        context: context,
-        initialDate: DateTime.now().add(const Duration(days: 1)),
-        firstDate: DateTime.now(),
-        lastDate: DateTime.now().add(const Duration(days: 365)),
-      );
-
-      if (!mounted || selectedDate == null) return;
-
-      selectedTime = await showTimePicker(
-        context: context,
-        initialTime: TimeOfDay.now(),
-      );
-
-      if (!mounted || selectedTime == null) return;
-    }
-
     if (!mounted) return;
+    if (ambulance['ambulance_id'] == null || ambulance['driver_id'] == null) {
+      _showMessage('Please select a specific available driver first.');
+      return;
+    }
 
     setState(() {
       _selectedBookingType = bookingType;
@@ -512,11 +903,145 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildHome() {
-    final user = Supabase.instance.client.auth.currentUser;
-
     return ListView(
       padding: const EdgeInsets.fromLTRB(18, 12, 18, 28),
       children: [
+        // Available ambulances and the user's GPS position.
+        ClipRRect(
+          borderRadius: BorderRadius.circular(20),
+          child: SizedBox(
+            height: 270,
+            child: Stack(
+              children: [
+                FlutterMap(
+                  key: ValueKey(
+                    _pickupLocation?.toString() ??
+                        _currentLocation?.toString() ??
+                        'sylhet',
+                  ),
+                  options: MapOptions(
+                    initialCenter:
+                        _pickupLocation ??
+                        _currentLocation ??
+                        const LatLng(24.8949, 91.8687),
+                    initialZoom: 13,
+                    // Tapping the map opens the existing pickup selector.
+                    onTap: (_, __) => _selectPickupLocation(),
+                  ),
+                  children: [
+                    TileLayer(
+                      urlTemplate:
+                          'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                      userAgentPackageName: 'com.mediride.app',
+                    ),
+                    MarkerLayer(
+                      markers: [
+                        if (_currentLocation != null)
+                          Marker(
+                            point: _currentLocation!,
+                            width: 44,
+                            height: 44,
+                            child: const Icon(
+                              Icons.my_location,
+                              color: Colors.blue,
+                              size: 32,
+                            ),
+                          ),
+                        if (_pickupLocation != null)
+                          Marker(
+                            point: _pickupLocation!,
+                            width: 46,
+                            height: 46,
+                            child: const Icon(
+                              Icons.location_pin,
+                              color: Colors.red,
+                              size: 42,
+                            ),
+                          ),
+                        ..._sortedAvailableAmbulances.map(
+                          (ambulance) => Marker(
+                            point: _coordinateOf(ambulance)!,
+                            width: 48,
+                            height: 48,
+                            child: GestureDetector(
+                              onTap: () => _showAmbulanceOnMap(ambulance),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: primaryBlue,
+                                    width: 2,
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.local_shipping,
+                                  color: primaryBlue,
+                                  size: 27,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    RichAttributionWidget(
+                      attributions: [
+                        TextSourceAttribution('OpenStreetMap contributors'),
+                      ],
+                    ),
+                  ],
+                ),
+                Positioned(
+                  top: 10,
+                  right: 10,
+                  child: Material(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'Refresh available ambulances',
+                          onPressed: _ambulancesLoading
+                              ? null
+                              : _loadAvailableAmbulances,
+                          icon: const Icon(Icons.refresh, color: primaryBlue),
+                        ),
+                        IconButton(
+                          tooltip: 'Update my GPS location',
+                          onPressed: _gpsLoading ? null : _loadCurrentLocation,
+                          icon: const Icon(
+                            Icons.my_location,
+                            color: primaryBlue,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          _ambulanceLoadError != null
+              ? 'Unable to load ambulances. Check Supabase access and refresh.'
+              : _ambulancesLoading
+              ? 'Loading available ambulances...'
+              : '${_availableAmbulances.length} available ambulance(s) with saved GPS coordinates',
+          style: TextStyle(
+            color: _ambulanceLoadError != null ? Colors.red : navy,
+            fontSize: 12,
+          ),
+        ),
+        const SizedBox(height: 5),
+        const Text(
+          'Blue: your GPS  •  Red: pickup  •  Ambulance: available (no distance limit)',
+          style: TextStyle(fontSize: 11, color: Colors.black54),
+        ),
+        const SizedBox(height: 14),
         Material(
           color: Colors.white,
           borderRadius: BorderRadius.circular(15),
@@ -554,7 +1079,10 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          _pickupAddress ?? 'Sylhet, Bangladesh',
+                          _pickupAddress ??
+                              (_currentLocation != null
+                                  ? 'Current GPS location'
+                                  : 'Select pickup location'),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -575,7 +1103,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 14),
         Container(
           padding: const EdgeInsets.all(21),
           decoration: BoxDecoration(
@@ -603,12 +1131,12 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     const SizedBox(height: 12),
                     Text(
-                      'Hello${user?.email != null ? '!' : '!'}',
+                      'Welcome to MediRide!',
                       style: const TextStyle(color: Colors.white, fontSize: 14),
                     ),
                     const SizedBox(height: 7),
                     const Text(
-                      'Emergency care,\njust a tap away.',
+                      'Your care,\nour priority.',
                       style: TextStyle(
                         color: Colors.white,
                         fontSize: 23,
@@ -637,11 +1165,47 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
         ),
+        const SizedBox(height: 20),
+        // Prominent SOS action on Home, separate from normal ambulance booking.
+        SizedBox(
+          width: double.infinity,
+          height: 58,
+          child: ElevatedButton.icon(
+            onPressed: _sosLoading ? null : _startEmergencySos,
+            icon: _sosLoading
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Icon(Icons.sos_rounded),
+            label: Text(
+              _sosLoading
+                  ? 'Finding nearest ambulance...'
+                  : 'EMERGENCY SOS  •  Find Nearest Ambulance',
+            ),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFDC2626),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(15),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'SOS suggests the nearest available vehicle. You review and confirm before requesting a driver.',
+          style: TextStyle(fontSize: 11, color: Colors.black54),
+        ),
         const SizedBox(height: 27),
         _sectionTitle(
           'Choose Your Ambulance',
           subtitle:
-              'Tap a type to view its facilities, estimated arrival and fare.',
+              'Tap a type to view facilities and distance-based fare rates.',
         ),
         const SizedBox(height: 16),
 
@@ -738,7 +1302,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                       const SizedBox(height: 5),
                       Text(
-                        '৳${_formatPrice(ambulance['price'] as int)}',
+                        'From ৳${_formatPrice(ambulance['price'] as int)}',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           color: color,
@@ -748,7 +1312,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'ETA ${ambulance['eta']}',
+                        'ETA (demo) ${ambulance['eta']}',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           color: Colors.grey.shade600,
@@ -787,122 +1351,6 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildServices() {
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        _sectionTitle(
-          'Our Services',
-          subtitle: 'Choose how and when you need an ambulance.',
-        ),
-        const SizedBox(height: 22),
-        _largeServiceCard(
-          icon: Icons.emergency_rounded,
-          color: const Color(0xFFDC2626),
-          title: 'Emergency Booking',
-          subtitle: 'Need an ambulance right now?',
-          description:
-              'Select an ambulance, enter pickup and destination, and provide patient information.',
-          buttonText: 'Book Now',
-          onTap: () => _openServiceAmbulances('Emergency'),
-        ),
-        const SizedBox(height: 16),
-        _largeServiceCard(
-          icon: Icons.calendar_month_rounded,
-          color: const Color(0xFF0891B2),
-          title: 'Reservation',
-          subtitle: 'Plan your journey in advance.',
-          description:
-              'Choose your preferred date and time for a hospital visit, patient transfer or scheduled journey.',
-          buttonText: 'Schedule Ambulance',
-          onTap: () => _openServiceAmbulances('Reservation'),
-        ),
-
-        // Ambulance Categories section intentionally removed.
-      ],
-    );
-  }
-
-  Widget _largeServiceCard({
-    required IconData icon,
-    required Color color,
-    required String title,
-    required String subtitle,
-    required String description,
-    required String buttonText,
-    required VoidCallback onTap,
-  }) {
-    return Container(
-      padding: const EdgeInsets.all(19),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: borderColor),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            height: 54,
-            width: 54,
-            decoration: BoxDecoration(
-              color: color.withOpacity(0.10),
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: Icon(icon, color: color, size: 30),
-          ),
-          const SizedBox(height: 15),
-          Text(
-            title,
-            style: const TextStyle(
-              fontSize: 19,
-              fontWeight: FontWeight.bold,
-              color: navy,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            subtitle,
-            style: TextStyle(
-              color: color,
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 9),
-          Text(
-            description,
-            style: TextStyle(
-              color: Colors.grey.shade600,
-              height: 1.5,
-              fontSize: 12,
-            ),
-          ),
-          const SizedBox(height: 17),
-          SizedBox(
-            width: double.infinity,
-            height: 47,
-            child: ElevatedButton(
-              onPressed: onTap,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: color,
-                foregroundColor: Colors.white,
-                elevation: 0,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(13),
-                ),
-              ),
-              child: Text(
-                buttonText,
-                style: const TextStyle(fontWeight: FontWeight.bold),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   void _openServiceAmbulances(String bookingType) {
     showModalBottomSheet(
       context: context,
@@ -930,7 +1378,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                'Select the ambulance type that suits the patient.',
+                'Select the ambulance type that suits the mediuser.',
                 style: TextStyle(color: Colors.grey.shade600, fontSize: 13),
               ),
               const SizedBox(height: 16),
@@ -963,12 +1411,12 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       title: Text('${ambulance['name']} Ambulance'),
       subtitle: Text(
-        '৳${_formatPrice(ambulance['price'] as int)} · ETA ${ambulance['eta']}',
+        'Base ৳${_formatPrice(ambulance['price'] as int)} + ৳${ambulance['perKm']}/km · ETA is illustrative',
       ),
       trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
       onTap: () {
         Navigator.pop(sheetContext);
-        _startBooking(bookingType, ambulance);
+        _chooseSpecificAmbulance(ambulance, bookingType: bookingType);
       },
     );
   }
@@ -1194,7 +1642,7 @@ class _HomeScreenState extends State<HomeScreen> {
             const SizedBox(height: 12),
           ],
           Text(
-            'Estimated fare: ৳${_formatPrice(ambulance['price'] as int)}',
+            'Fare: base ৳${_formatPrice(ambulance['price'] as int)} + ৳${ambulance['perKm']}/km',
             style: const TextStyle(color: navy, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 12),
@@ -1357,9 +1805,13 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     final List<Widget> pages = [
       _buildHome(),
-      _buildServices(),
-      _buildActivity(),
-      _buildProfile(),
+      const ServicesScreen(),
+      ActivityScreen(onBookAmbulance: () => setState(() => _selectedIndex = 0)),
+      ProfileScreen(
+        onLogout: _logout,
+        themeMode: widget.themeMode,
+        onThemeChanged: widget.onThemeChanged,
+      ),
     ];
 
     final List<String> titles = [

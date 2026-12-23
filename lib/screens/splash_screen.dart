@@ -5,8 +5,14 @@ import 'package:flutter/material.dart';
 import 'auth_gate.dart';
 
 class SplashScreen extends StatefulWidget {
-  const SplashScreen({super.key});
+  final ThemeMode themeMode;
+  final Future<void> Function(ThemeMode) onThemeChanged;
 
+  const SplashScreen({
+    super.key,
+    required this.themeMode,
+    required this.onThemeChanged,
+  });
   @override
   State<SplashScreen> createState() => _SplashScreenState();
 }
@@ -30,7 +36,12 @@ class _SplashScreenState extends State<SplashScreen> {
 
     Navigator.pushReplacement(
       context,
-      MaterialPageRoute(builder: (context) => const AuthGate()),
+      MaterialPageRoute(
+        builder: (context) => AuthGate(
+          themeMode: widget.themeMode,
+          onThemeChanged: widget.onThemeChanged,
+        ),
+      ),
     );
   }
 
